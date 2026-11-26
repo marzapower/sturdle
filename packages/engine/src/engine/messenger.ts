@@ -11,7 +11,6 @@ export enum Event {
   JobCompleted = "job:completed",
   JobFailed = "job:failed",
   JobSuspended = "job:suspended",
-  JobScheduled = "job:scheduled",
   GracefullyShutdown = "gracefully-shutdown",
   WorkerReady = "worker:ready",
   WorkerJobCompleted = "worker:job-completed",
@@ -23,27 +22,20 @@ export enum Event {
 
 const log = Logger.ns("Sturdle").tagged("Messenger");
 
+/** The event bus of one engine: its components talk to each other, never to another engine's. */
 export class Messenger extends EventEmitter {
-  private static privateInstance: Messenger;
-  private static chattersMapping = new Map<Chatter, Map<Event, OnParams[1]>>();
+  private chattersMapping = new Map<Chatter, Map<Event, OnParams[1]>>();
 
-  private constructor() {
+  constructor() {
     super();
+    this.setMaxListeners(1000);
   }
 
-  static get obj() {
-    if (!Messenger.privateInstance) {
-      Messenger.privateInstance = new Messenger();
-      Messenger.privateInstance.setMaxListeners(1000);
-    }
-    return Messenger.privateInstance;
-  }
-
-  static listen(chatter: Chatter, event: Event, listener: OnParams[1]) {
-    let chatterMapping = Messenger.chattersMapping.get(chatter);
+  listen(chatter: Chatter, event: Event, listener: OnParams[1]) {
+    let chatterMapping = this.chattersMapping.get(chatter);
     if (!chatterMapping) {
       chatterMapping = new Map<Event, OnParams[1]>();
-      Messenger.chattersMapping.set(chatter, chatterMapping);
+      this.chattersMapping.set(chatter, chatterMapping);
     }
 
     const listeners = chatterMapping.get(event);
@@ -60,31 +52,31 @@ export class Messenger extends EventEmitter {
       return;
     }
 
-    Messenger.obj.on(event, listener);
+    this.on(event, listener);
   }
 
-  static unlisten(chatter: Chatter, event: Event) {
-    const chatterMapping = Messenger.chattersMapping.get(chatter);
+  unlisten(chatter: Chatter, event: Event) {
+    const chatterMapping = this.chattersMapping.get(chatter);
     if (chatterMapping) {
       const listener = chatterMapping.get(event);
       if (listener) {
-        Messenger.obj.off(event, listener);
+        this.off(event, listener);
       }
       chatterMapping.delete(event);
     }
   }
 
-  static stopListening(chatter: Chatter) {
-    const chatterMapping = Messenger.chattersMapping.get(chatter);
+  stopListening(chatter: Chatter) {
+    const chatterMapping = this.chattersMapping.get(chatter);
     if (chatterMapping) {
       for (const event of chatterMapping.keys()) {
-        Messenger.unlisten(chatter, event);
+        this.unlisten(chatter, event);
       }
-      Messenger.chattersMapping.delete(chatter);
+      this.chattersMapping.delete(chatter);
     }
   }
 
-  static emit(event: Event, ...args: unknown[]) {
-    Messenger.obj.emit(event, ...args);
+  override emit(event: Event, ...args: unknown[]): boolean {
+    return super.emit(event, ...args);
   }
 }

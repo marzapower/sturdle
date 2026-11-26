@@ -54,6 +54,10 @@ export abstract class BaseDatabaseAdapter implements DatabaseAdapter {
   abstract acquireLock(key: string, ttlMs: number): Promise<string | null>;
   abstract releaseLock(key: string, token: string): Promise<boolean>;
   abstract cleanupExpiredLocks(): Promise<number>;
+  abstract getCronState(code: string): Promise<Date | null>;
+  abstract initCronState(code: string, at: Date): Promise<void>;
+  abstract advanceCronState(code: string, occurrence: Date): Promise<boolean>;
+  abstract getOldestOverdueAt(queueName: string): Promise<Date | null>;
   abstract healthCheck(): Promise<{ healthy: boolean; message?: string }>;
   abstract getMetrics(): Promise<Record<string, unknown>>;
   abstract releaseStaleJobs(queueName: string, staleAfterMs: number): Promise<number>;

@@ -19,14 +19,18 @@ function setup() {
   const events: EngineEvent[] = [];
   const adapter = new InMemoryAdapter();
   const databaseEngine = new DatabaseEngine({ adapter });
-  const dispatcher = new Dispatcher(1, databaseEngine, undefined, (event) => events.push(event));
+  const messenger = new Messenger();
+  const dispatcher = new Dispatcher(1, databaseEngine, messenger, undefined, (event) =>
+    events.push(event),
+  );
   const queue = new Queue(
     { name: QUEUE_NAME, concurrency: 3, priority: 50 },
     databaseEngine,
     "test-consumer",
+    messenger,
   );
   dispatcher.registerQueue(queue);
-  return { adapter, databaseEngine, dispatcher, queue, events };
+  return { adapter, databaseEngine, dispatcher, queue, events, messenger };
 }
 
 async function enqueueAndDequeue(
@@ -48,10 +52,10 @@ describe("Worker", () => {
   });
 
   it("dead letters a job whose code has no registered handler on this instance", async () => {
-    const { adapter, databaseEngine, dispatcher, queue, events } = setup();
+    const { adapter, databaseEngine, dispatcher, queue, events, messenger } = setup();
     const job = await enqueueAndDequeue(queue, databaseEngine, "unregistered-code");
 
-    const worker = new Worker(dispatcher, "test-worker");
+    const worker = new Worker(dispatcher, "test-worker", messenger);
     worker.assignJob(job);
     await worker.waitForCompletion();
 
@@ -77,7 +81,7 @@ describe("Worker", () => {
   });
 
   it("dead letters a job whose payload fails the definition's schema, without calling the handler", async () => {
-    const { adapter, databaseEngine, dispatcher, queue, events } = setup();
+    const { adapter, databaseEngine, dispatcher, queue, events, messenger } = setup();
     const func = vi.fn();
     JobRegistry.register({
       name: "Order / Unlock",
@@ -90,7 +94,7 @@ describe("Worker", () => {
       orderId: 1,
     });
 
-    const worker = new Worker(dispatcher, "test-worker");
+    const worker = new Worker(dispatcher, "test-worker", messenger);
     worker.assignJob(job);
     await worker.waitForCompletion();
 
@@ -113,7 +117,7 @@ describe("Worker", () => {
   });
 
   it("runs the handler and completes the job when the payload matches the schema", async () => {
-    const { adapter, databaseEngine, dispatcher, queue } = setup();
+    const { adapter, databaseEngine, dispatcher, queue, messenger } = setup();
     const func = vi.fn().mockResolvedValue(undefined);
     JobRegistry.register({
       name: "Order / Unlock",
@@ -126,7 +130,7 @@ describe("Worker", () => {
       orderId: "abc",
     });
 
-    const worker = new Worker(dispatcher, "test-worker");
+    const worker = new Worker(dispatcher, "test-worker", messenger);
     worker.assignJob(job);
     await worker.waitForCompletion();
 
@@ -137,7 +141,7 @@ describe("Worker", () => {
   });
 
   it("runs the handler unchanged when the definition declares no payloadSchema", async () => {
-    const { adapter, databaseEngine, dispatcher, queue } = setup();
+    const { adapter, databaseEngine, dispatcher, queue, messenger } = setup();
     const func = vi.fn().mockResolvedValue(undefined);
     JobRegistry.register({
       name: "Order / Unlock",
@@ -149,7 +153,7 @@ describe("Worker", () => {
       anything: "goes",
     });
 
-    const worker = new Worker(dispatcher, "test-worker");
+    const worker = new Worker(dispatcher, "test-worker", messenger);
     worker.assignJob(job);
     await worker.waitForCompletion();
 
@@ -160,7 +164,7 @@ describe("Worker", () => {
   });
 
   it("emits WorkerJobSuspended and leaves stats and telemetry untouched when the handler suspends the job", async () => {
-    const { adapter, databaseEngine, dispatcher, queue, events } = setup();
+    const { adapter, databaseEngine, dispatcher, queue, events, messenger } = setup();
 
     JobRegistry.register({
       name: "Worker sleep job",
@@ -173,10 +177,10 @@ describe("Worker", () => {
 
     const job = await enqueueAndDequeue(queue, databaseEngine, "worker-sleep-job");
 
-    const worker = new Worker(dispatcher, "test-worker");
+    const worker = new Worker(dispatcher, "test-worker", messenger);
     const chatter = {};
     const suspendedEvents: unknown[] = [];
-    Messenger.listen(chatter, Event.WorkerJobSuspended, (...args: unknown[]) => {
+    messenger.listen(chatter, Event.WorkerJobSuspended, (...args: unknown[]) => {
       suspendedEvents.push(args);
     });
 
@@ -190,6 +194,6 @@ describe("Worker", () => {
     const stored = await adapter.getJob(job.id);
     expect(stored?.status).toBe("delayed");
 
-    Messenger.stopListening(chatter);
+    messenger.stopListening(chatter);
   });
 });

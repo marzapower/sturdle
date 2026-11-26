@@ -11,10 +11,10 @@ import {
   markErrorReported,
   wasErrorReported,
 } from "./dispatcher.js";
-import { Event, Messenger } from "./messenger.js";
+import { Event, type Messenger } from "./messenger.js";
 import { validateJobPayload } from "./payload.js";
 import { JobRegistry } from "./registry.js";
-import { Stoppable } from "./shared.js";
+import { SHUTDOWN_WAIT_MS, Stoppable } from "./shared.js";
 
 interface WorkerStats {
   completed: number;
@@ -29,8 +29,8 @@ export class Worker extends Stoppable implements Chatter {
   private reserved = false;
   private currentJobPromise: Promise<void> | null = null;
 
-  constructor(dispatcher: Dispatcher, id: string) {
-    super();
+  constructor(dispatcher: Dispatcher, id: string, messenger: Messenger) {
+    super(messenger);
     this.dispatcher = dispatcher;
     this.stats = {
       completed: 0,
@@ -56,10 +56,9 @@ export class Worker extends Stoppable implements Chatter {
 
     this.shuttingDown = true;
 
-    const timeoutMs = 10000;
     const startTime = Date.now();
 
-    while (this.running && Date.now() - startTime < timeoutMs) {
+    while (this.running && Date.now() - startTime < SHUTDOWN_WAIT_MS) {
       await new Promise<void>((resolve) => {
         setTimeout(resolve, 100);
       });
@@ -89,7 +88,7 @@ export class Worker extends Stoppable implements Chatter {
   private signalReady() {
     if (!this.running && !this.isWaiting && !this.halted) {
       this.isWaiting = true;
-      Messenger.emit(Event.WorkerReady, this);
+      this.messenger.emit(Event.WorkerReady, this);
     }
   }
 
@@ -151,10 +150,10 @@ export class Worker extends Stoppable implements Chatter {
       const outcome = await handler(job);
 
       if (outcome === JOB_SUSPENDED) {
-        Messenger.emit(Event.WorkerJobSuspended, this, job);
+        this.messenger.emit(Event.WorkerJobSuspended, this, job);
       } else {
         this.stats.completed++;
-        Messenger.emit(Event.WorkerJobCompleted, this, job);
+        this.messenger.emit(Event.WorkerJobCompleted, this, job);
       }
     } catch (e) {
       this.stats.failed++;
@@ -171,7 +170,7 @@ export class Worker extends Stoppable implements Chatter {
         });
       }
 
-      Messenger.emit(Event.WorkerJobFailed, this, job, e);
+      this.messenger.emit(Event.WorkerJobFailed, this, job, e);
     } finally {
       this.running = false;
       this.currentJobPromise = null;
@@ -196,6 +195,11 @@ export class Worker extends Stoppable implements Chatter {
 
   get isRunning(): boolean {
     return this.running;
+  }
+
+  /** True from the moment a job is assigned until it has settled. */
+  get isBusy(): boolean {
+    return this.reserved || this.running;
   }
 
   async waitForCompletion(): Promise<void> {

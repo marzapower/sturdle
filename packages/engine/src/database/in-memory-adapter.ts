@@ -20,6 +20,12 @@ import type {
 import { mergeByAttempt } from "./merge-by-attempt.js";
 import { aggregateTaskStats } from "./task-stats.js";
 
+interface StreamEntry {
+  queueName: string;
+  acknowledged: boolean;
+  timestamp: Date; // when the job last entered the stream
+}
+
 interface DelayedEntry {
   jobId: string;
   queueName: string;
@@ -38,9 +44,10 @@ interface LockEntry {
 export class InMemoryAdapter implements DatabaseAdapter {
   private connected = false;
   private jobs = new Map<string, Job>();
-  private stream = new Map<string, { queueName: string; acknowledged: boolean }>(); // jobId -> entry
+  private stream = new Map<string, StreamEntry>(); // jobId -> entry
   private delayed = new Map<string, DelayedEntry>(); // jobId -> entry
   private locks = new Map<string, LockEntry>();
+  private cronState = new Map<string, Date>(); // cron job code -> last occurrence seen
   private logs = new Map<string, Log[]>();
   private steps = new Map<string, JobStep[]>();
 
@@ -71,7 +78,7 @@ export class InMemoryAdapter implements DatabaseAdapter {
     this.jobs.set(id, fullJob);
 
     if (!job.delayUntil || job.delayUntil <= now) {
-      this.stream.set(id, { queueName, acknowledged: false });
+      this.stream.set(id, { queueName, acknowledged: false, timestamp: now });
     } else {
       this.delayed.set(id, { jobId: id, queueName, executeAt: job.delayUntil });
     }
@@ -291,7 +298,7 @@ export class InMemoryAdapter implements DatabaseAdapter {
       return;
     }
 
-    this.stream.set(jobId, { queueName, acknowledged: false });
+    this.stream.set(jobId, { queueName, acknowledged: false, timestamp: new Date() });
 
     const job = this.jobs.get(jobId);
     if (job) {
@@ -369,6 +376,49 @@ export class InMemoryAdapter implements DatabaseAdapter {
     }
     await Promise.resolve();
     return count;
+  }
+
+  async getCronState(code: string): Promise<Date | null> {
+    await Promise.resolve();
+    return this.cronState.get(code) ?? null;
+  }
+
+  async initCronState(code: string, at: Date): Promise<void> {
+    if (!this.cronState.has(code)) {
+      this.cronState.set(code, at);
+    }
+    await Promise.resolve();
+  }
+
+  // Compare and set with nothing awaited in between, so that only one concurrent caller wins.
+  async advanceCronState(code: string, occurrence: Date): Promise<boolean> {
+    const last = this.cronState.get(code);
+    const advances = last !== undefined && last < occurrence;
+    if (advances) {
+      this.cronState.set(code, occurrence);
+    }
+    await Promise.resolve();
+    return advances;
+  }
+
+  async getOldestOverdueAt(queueName: string): Promise<Date | null> {
+    const now = new Date();
+    let oldest: Date | null = null;
+    const consider = (since: Date) => {
+      if (!oldest || since < oldest) oldest = since;
+    };
+
+    for (const [jobId, entry] of this.stream.entries()) {
+      if (entry.queueName !== queueName || entry.acknowledged) continue;
+      // As in dequeueJob: an unacknowledged entry whose job is not "pending" is already claimed.
+      if (this.jobs.get(jobId)?.status === "pending") consider(entry.timestamp);
+    }
+    for (const entry of this.delayed.values()) {
+      if (entry.queueName === queueName && entry.executeAt <= now) consider(entry.executeAt);
+    }
+
+    await Promise.resolve();
+    return oldest;
   }
 
   async healthCheck(): Promise<{ healthy: boolean; message?: string }> {

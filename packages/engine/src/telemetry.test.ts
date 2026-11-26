@@ -1,6 +1,21 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, expectTypeOf, it, vi } from "vitest";
 
 import { emitEngineEvent, type EngineEvent } from "./telemetry.js";
+
+describe("EngineEvent", () => {
+  // The types are checked by `typecheck`, not by running the test.
+  it("lets a consumer read jobId and code without narrowing the event", () => {
+    const read = (event: EngineEvent) => ({ jobId: event.jobId, code: event.code });
+
+    expectTypeOf(read).returns.toEqualTypeOf<{
+      jobId: string | undefined;
+      code: string | undefined;
+    }>();
+    expect(
+      read({ type: "engine.lag", queue: "default", ageMs: 1, oldestAt: new Date(0) }),
+    ).toStrictEqual({ jobId: undefined, code: undefined });
+  });
+});
 
 describe("emitEngineEvent", () => {
   it("does nothing when no listener is given", () => {

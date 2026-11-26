@@ -127,6 +127,24 @@ export class DatabaseEngine {
     return this.adapter.cleanupExpiredLocks();
   }
 
+  // Cron State
+  async getCronState(code: string): Promise<Date | null> {
+    return this.adapter.getCronState(code);
+  }
+
+  async initCronState(code: string, at: Date): Promise<void> {
+    return this.adapter.initCronState(code, at);
+  }
+
+  async advanceCronState(code: string, occurrence: Date): Promise<boolean> {
+    return this.adapter.advanceCronState(code, occurrence);
+  }
+
+  // Lag
+  async getOldestOverdueAt(queueName: string): Promise<Date | null> {
+    return this.adapter.getOldestOverdueAt(queueName);
+  }
+
   // Job Recovery
   async releaseStaleJobs(queueName: string, staleAfterMs: number): Promise<number> {
     return this.adapter.releaseStaleJobs(queueName, staleAfterMs);

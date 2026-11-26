@@ -1,17 +1,9 @@
+import { throwCollected } from "./pass.js";
 import { type Queue } from "./queue.js";
-import { Stoppable } from "./shared.js";
+import { Loggable } from "./shared.js";
 
-export interface AsyncSchedulerOptions {
-  cycleIntervalMs?: number;
-}
-
-export class AsyncScheduler extends Stoppable {
+export class AsyncScheduler extends Loggable {
   private queues = new Set<Queue>();
-
-  constructor(options: AsyncSchedulerOptions = {}) {
-    super();
-    this.cycleIntervalMs = options.cycleIntervalMs ?? 1000;
-  }
 
   registerQueue(queue: Queue): void {
     this.queues.add(queue);
@@ -23,36 +15,30 @@ export class AsyncScheduler extends Stoppable {
     this.logger.info(`Unregistered queue "${queue.name}" from delayed job polling`);
   }
 
-  async start() {
-    this.logger.info("AsyncScheduler started");
-    await this.startCycle();
-  }
-
-  async runCycle() {
+  /**
+   * Moves the delayed jobs whose time has come back to their queue and returns how many. A queue
+   * that fails does not hold back the others; what failed is thrown once all have been visited.
+   */
+  async promoteDue(): Promise<number> {
     const now = Date.now();
+    let promoted = 0;
+    const errors: unknown[] = [];
 
     for (const queue of this.queues) {
       try {
         const readyJobIds = await queue.getReadyDelayedJobIds(now);
         for (const jobId of readyJobIds) {
           await queue.moveJobToStream(jobId);
+          promoted++;
           this.logger.info(`Moved delayed job ${jobId} to stream for queue "${queue.name}"`);
         }
       } catch (error) {
-        // An uncaught error here would kill the cycle timer forever (Stoppable.startCycle
-        // never re-arms after a throw), silently stopping all delayed-job polling.
-        this.logger.error(`Error processing delayed jobs for queue "${queue.name}"`, error);
+        errors.push(error);
       }
     }
-  }
 
-  async shutdown() {
-    while (this.running) {
-      await new Promise<void>((resolve) => {
-        setTimeout(resolve, 100);
-      });
-    }
-    this.logger.info("AsyncScheduler stopped");
+    throwCollected(errors);
+    return promoted;
   }
 
   /**

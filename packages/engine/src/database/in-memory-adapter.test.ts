@@ -561,6 +561,152 @@ describe("InMemoryAdapter", () => {
     });
   });
 
+  describe("cron state", () => {
+    const CODE = "cron/report";
+    const seen = new Date("2024-01-01T00:01:00.000Z");
+    const newer = new Date("2024-01-01T00:02:00.000Z");
+    const older = new Date("2024-01-01T00:00:00.000Z");
+
+    it("is null for a code never seen", async () => {
+      expect(await adapter.getCronState(CODE)).toBeNull();
+    });
+
+    it("keeps the first value when initialised twice", async () => {
+      await adapter.initCronState(CODE, seen);
+      await adapter.initCronState(CODE, newer);
+
+      expect(await adapter.getCronState(CODE)).toEqual(seen);
+    });
+
+    it("advances to a newer occurrence", async () => {
+      await adapter.initCronState(CODE, seen);
+
+      expect(await adapter.advanceCronState(CODE, newer)).toBe(true);
+      expect(await adapter.getCronState(CODE)).toEqual(newer);
+    });
+
+    it("does not advance to the same or an older occurrence", async () => {
+      await adapter.initCronState(CODE, seen);
+
+      expect(await adapter.advanceCronState(CODE, new Date(seen))).toBe(false);
+      expect(await adapter.advanceCronState(CODE, older)).toBe(false);
+      expect(await adapter.getCronState(CODE)).toEqual(seen);
+    });
+
+    it("does not advance, nor create, the state of a code never initialised", async () => {
+      expect(await adapter.advanceCronState(CODE, newer)).toBe(false);
+      expect(await adapter.getCronState(CODE)).toBeNull();
+    });
+
+    it("keeps one state per code", async () => {
+      await adapter.initCronState(CODE, seen);
+      await adapter.initCronState("cron/other", older);
+
+      await adapter.advanceCronState("cron/other", newer);
+
+      expect(await adapter.getCronState(CODE)).toEqual(seen);
+    });
+  });
+
+  describe("getOldestOverdueAt", () => {
+    const ago = (ms: number) => new Date(Date.now() - ms);
+
+    /** A job put back in the delayed set, due at `executeAt`. */
+    async function delayedUntil(executeAt: Date) {
+      const job = await adapter.enqueueJob(QUEUE, baseInput());
+      await adapter.scheduleDelayedJob(QUEUE, job.id, executeAt);
+    }
+
+    it("is null for an empty queue", async () => {
+      await adapter.enqueueJob("other-queue", baseInput());
+
+      expect(await adapter.getOldestOverdueAt(QUEUE)).toBeNull();
+    });
+
+    it("is the stream timestamp of the oldest pending job", async () => {
+      const older = await adapter.enqueueJob(QUEUE, baseInput());
+      await sleep(5);
+      await adapter.enqueueJob(QUEUE, baseInput());
+
+      expect(await adapter.getOldestOverdueAt(QUEUE)).toEqual(older.createdAt);
+    });
+
+    it("takes the time a promoted job returned to the stream, not its creation", async () => {
+      const job = await adapter.enqueueJob(QUEUE, baseInput());
+      await adapter.scheduleDelayedJob(QUEUE, job.id, ago(1000));
+      await sleep(5);
+      const promotedFrom = Date.now();
+
+      await adapter.moveJobToStream(QUEUE, job.id);
+
+      const oldest = await adapter.getOldestOverdueAt(QUEUE);
+      expect(oldest?.getTime()).toBeGreaterThanOrEqual(promotedFrom);
+    });
+
+    it("is the execution time of an overdue delayed job", async () => {
+      const executeAt = ago(60_000);
+      await delayedUntil(executeAt);
+
+      expect(await adapter.getOldestOverdueAt(QUEUE)).toEqual(executeAt);
+    });
+
+    it("ignores a delayed job in the future", async () => {
+      await adapter.enqueueJob(QUEUE, {
+        ...baseInput(),
+        delayUntil: new Date(Date.now() + 60_000),
+      });
+
+      expect(await adapter.getOldestOverdueAt(QUEUE)).toBeNull();
+    });
+
+    it("ignores a job being processed", async () => {
+      await adapter.enqueueJob(QUEUE, baseInput());
+      await adapter.dequeueJob(QUEUE, "consumer");
+
+      expect(await adapter.getOldestOverdueAt(QUEUE)).toBeNull();
+    });
+
+    it.each(["completed", "failed"] as const)("ignores a %s job", async (status) => {
+      const job = await adapter.enqueueJob(QUEUE, baseInput());
+      await adapter.updateJob(job.id, { status });
+
+      expect(await adapter.getOldestOverdueAt(QUEUE)).toBeNull();
+    });
+
+    it("counts a job released from a stale consumer, from when it entered the stream", async () => {
+      const job = await adapter.enqueueJob(QUEUE, baseInput());
+      await adapter.dequeueJob(QUEUE, "consumer");
+      await sleep(5);
+      await adapter.releaseStaleJobs(QUEUE, 0);
+
+      expect(await adapter.getOldestOverdueAt(QUEUE)).toEqual(job.createdAt);
+    });
+
+    it("counts a job waiting on a concurrency limit", async () => {
+      const keyed = { ...baseInput(), concurrencyKey: "k", concurrencyLimit: 1 };
+      await adapter.enqueueJob(QUEUE, keyed);
+      await adapter.dequeueJob(QUEUE, "consumer");
+      await sleep(5);
+      const waiting = await adapter.enqueueJob(QUEUE, keyed);
+
+      expect(await adapter.dequeueJob(QUEUE, "consumer")).toBeNull();
+      expect(await adapter.getOldestOverdueAt(QUEUE)).toEqual(waiting.createdAt);
+    });
+
+    it("returns the earlier of a pending job and an overdue delayed one", async () => {
+      const pending = await adapter.enqueueJob(QUEUE, baseInput());
+      await sleep(5);
+      await delayedUntil(new Date()); // due after the pending one entered the stream
+
+      expect(await adapter.getOldestOverdueAt(QUEUE)).toEqual(pending.createdAt);
+
+      const executeAt = ago(60_000);
+      await delayedUntil(executeAt);
+
+      expect(await adapter.getOldestOverdueAt(QUEUE)).toEqual(executeAt);
+    });
+  });
+
   describe("getJobStatsByCode", () => {
     it("counts jobs per status for the given code only", async () => {
       const pending = await adapter.enqueueJob(QUEUE, { ...baseInput(), code: "send-email" });

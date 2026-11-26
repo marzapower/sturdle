@@ -15,6 +15,7 @@ import {
   Dispatcher,
   JOB_SUSPENDED,
 } from "./dispatcher.js";
+import { Messenger } from "./messenger.js";
 import { Queue } from "./queue.js";
 import { JobRegistry } from "./registry.js";
 
@@ -24,11 +25,15 @@ function setup() {
   const events: EngineEvent[] = [];
   const adapter = new InMemoryAdapter();
   const databaseEngine = new DatabaseEngine({ adapter });
-  const dispatcher = new Dispatcher(1, databaseEngine, undefined, (event) => events.push(event));
+  const messenger = new Messenger();
+  const dispatcher = new Dispatcher(1, databaseEngine, messenger, undefined, (event) =>
+    events.push(event),
+  );
   const queue = new Queue(
     { name: QUEUE_NAME, concurrency: 3, priority: 50 },
     databaseEngine,
     "test-consumer",
+    messenger,
   );
   dispatcher.registerQueue(queue);
   return { adapter, databaseEngine, dispatcher, queue, events };
@@ -62,6 +67,7 @@ describe("calculateExponentialBackoff", () => {
 describe("createJobHandler", () => {
   afterEach(() => {
     JobRegistry.cleanUp();
+    vi.restoreAllMocks();
   });
 
   it("completes successfully and persists the result and steps", async () => {
@@ -588,6 +594,135 @@ describe("createJobHandler", () => {
     const sleepStep = steps.find((step) => step.name === "wait");
     expect(sleepStep?.kind).toBe("sleep");
     expect(sleepStep?.status).toBe("completed");
+  });
+
+  it.each([
+    ["returns", () => {}],
+    [
+      "throws something else",
+      () => {
+        throw new Error("wrapped");
+      },
+    ],
+  ])(
+    "suspends the job although its handler catches the suspension of a step.sleep and %s",
+    async (_then, goOn) => {
+      const { adapter, databaseEngine, dispatcher, queue, events } = setup();
+      // One attempt only: taken for a failure, the job would be dead-lettered.
+      const job = await enqueueAndDequeue(queue, databaseEngine, "swallowed-sleep-job", 1);
+      const funcDef: FunctionDefinition = {
+        name: "Swallowed sleep job",
+        func: async (ctx: FunctionContext) => {
+          try {
+            await ctx.step.sleep("wait", 60_000);
+          } catch {
+            goOn();
+          }
+          return { done: true };
+        },
+      };
+
+      await expect(createJobHandler(funcDef, dispatcher)(job)).resolves.toBe(JOB_SUSPENDED);
+
+      const stored = await adapter.getJob(job.id);
+      const [sleepStep] = await adapter.getJobSteps(job.id);
+      expect(stored?.status).toBe("delayed");
+      expect(stored?.delayUntil?.toISOString()).toBe(
+        (sleepStep?.result as { wakeAt: string }).wakeAt,
+      );
+      expect(stored?.attempts).toBe(0);
+      expect(stored?.result).toBeUndefined();
+      expect(stored?.metadata?.attemptHistory ?? []).toHaveLength(0);
+      expect(events).toHaveLength(0);
+    },
+  );
+
+  it.each<[string, (ctx: FunctionContext) => Promise<unknown>, string[]]>([
+    [
+      "an error thrown after the handler caught the suspension",
+      async ({ step }) => {
+        await step.sleep("wait", 60_000).catch(() => {});
+        throw new Error("wrapped");
+      },
+      ["Error thrown after the job was suspended Error: wrapped"],
+    ],
+    [
+      "nothing when the handler returns after catching the suspension",
+      async ({ step }) => step.sleep("wait", 60_000).catch(() => {}),
+      [],
+    ],
+    [
+      "nothing when the next step throws the suspension again",
+      async ({ step }) => {
+        await step.sleep("wait", 60_000).catch(() => {});
+        await step.run("after", () => 1);
+      },
+      [],
+    ],
+  ])("logs on the job %s", async (_what, func, errors) => {
+    const { adapter, databaseEngine, dispatcher, queue } = setup();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const job = await enqueueAndDequeue(queue, databaseEngine, "logged-job", 3);
+
+    await expect(createJobHandler({ name: "Logged job", func }, dispatcher)(job)).resolves.toBe(
+      JOB_SUSPENDED,
+    );
+
+    const logged = (await adapter.getJobLogs(job.id)).filter((log) => log.level === "error");
+    expect(logged.map((log) => log.message)).toStrictEqual(errors);
+  });
+
+  it("starts no further step once a suspension was thrown, although the handler caught it", async () => {
+    const { adapter, databaseEngine, dispatcher, queue } = setup();
+    JobRegistry.register({ name: "Child", event: "swallow/child", func: async () => ({}) });
+    const job = await enqueueAndDequeue(queue, databaseEngine, "swallow-and-go-on-job", 3);
+    const afterFn = vi.fn();
+    const funcDef: FunctionDefinition = {
+      name: "Swallow and go on job",
+      func: async ({ step }: FunctionContext) => {
+        await step.sleep("wait", 60_000).catch(() => {});
+        await step.run("after", afterFn).catch(() => {});
+        await step.sleep("longer", 3_600_000).catch(() => {});
+        await step.sendEvent("swallow/child", { name: "swallow/child", data: {} }).catch(() => {});
+        return {};
+      },
+    };
+    const handler = createJobHandler(funcDef, dispatcher);
+
+    await expect(handler(job)).resolves.toBe(JOB_SUSPENDED);
+
+    expect(afterFn).not.toHaveBeenCalled();
+    expect(await adapter.listJobs(QUEUE_NAME)).toHaveLength(1);
+    const steps = await adapter.getJobSteps(job.id);
+    expect(steps.map((step) => step.name)).toStrictEqual(["wait"]);
+    // The first wake time stands.
+    const { wakeAt } = steps[0]?.result as { wakeAt: string };
+    expect((await adapter.getJob(job.id))?.delayUntil?.toISOString()).toBe(wakeAt);
+
+    // Resumed, the sleep replays and what comes after it runs: here up to the next sleep.
+    await queue.moveJobToStream(job.id);
+    const resumed = await databaseEngine.dequeueJob(QUEUE_NAME, "test-consumer");
+    if (!resumed) throw new Error("Expected the resumed job");
+    await expect(handler(resumed)).resolves.toBe(JOB_SUSPENDED);
+    expect(afterFn).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the wake time of the first suspension when parallel sleeps throw one each", async () => {
+    const { adapter, databaseEngine, dispatcher, queue } = setup();
+    const job = await enqueueAndDequeue(queue, databaseEngine, "parallel-sleeps-job", 3);
+    const funcDef: FunctionDefinition = {
+      name: "Parallel sleeps job",
+      func: async ({ step }: FunctionContext) => {
+        await Promise.allSettled([step.sleep("first", 60_000), step.sleep("second", 3_600_000)]);
+        return {};
+      },
+    };
+
+    await expect(createJobHandler(funcDef, dispatcher)(job)).resolves.toBe(JOB_SUSPENDED);
+
+    const steps = await adapter.getJobSteps(job.id);
+    const { wakeAt } = steps.find((step) => step.name === "first")?.result as { wakeAt: string };
+    expect((await adapter.getJob(job.id))?.delayUntil?.toISOString()).toBe(wakeAt);
   });
 
   it("resumes after a suspended sleep, skipping the sleep and prior steps and keeping the same attempt", async () => {

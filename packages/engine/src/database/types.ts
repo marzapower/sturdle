@@ -156,6 +156,22 @@ export interface DatabaseAdapter {
   releaseLock(key: string, token: string): Promise<boolean>;
   cleanupExpiredLocks(): Promise<number>;
 
+  // Cron state: for each cron job code, the last occurrence the engines have seen.
+  getCronState(code: string): Promise<Date | null>; // null when the code has no state yet
+  initCronState(code: string, at: Date): Promise<void>; // insert if absent, no-op if present
+  // Atomic claim of an occurrence: true iff the stored value was older and is now `occurrence`.
+  // False for a code with no state.
+  advanceCronState(code: string, occurrence: Date): Promise<boolean>;
+
+  /**
+   * Since when the oldest overdue work of a queue has been due: the earlier of the stream timestamp
+   * of its oldest claimable job and the execution time of its oldest delayed job whose time has
+   * passed. Null when there is neither. Claimable means what `dequeueJob` could take as far as the
+   * stream goes: not acknowledged and held by no consumer. Concurrency keys are not evaluated, so a
+   * job waiting on a concurrency limit counts as overdue.
+   */
+  getOldestOverdueAt(queueName: string): Promise<Date | null>;
+
   // Health and monitoring
   healthCheck(): Promise<{ healthy: boolean; message?: string }>;
   getMetrics(): Promise<Record<string, unknown>>;

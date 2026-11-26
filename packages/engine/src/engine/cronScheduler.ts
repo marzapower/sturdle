@@ -1,63 +1,94 @@
 import type { DatabaseEngine } from "./database-engine.js";
-import { Event, Messenger } from "./messenger.js";
-import { JobRegistry } from "./registry.js";
-import { Stoppable } from "./shared.js";
-import { getNextCronRun } from "./utils.js";
+import { throwCollected } from "./pass.js";
+import { type JobDefinition, JobRegistry } from "./registry.js";
+import { Loggable } from "./shared.js";
+import { getPreviousCronRun } from "./utils.js";
 
-export class CronScheduler extends Stoppable {
-  private static cronInterval = 1000;
-  private static lockTtlMs = 120_000;
-  private lastScheduledTimes = new Map<string, number>(); // Store seconds timestamp directly
+export interface CronSchedulerOptions {
+  /** Enqueues one run of the cron job with this code. */
+  enqueue: (code: string) => Promise<unknown>;
+  /** An occurrence older than this is not fired. Default one hour. */
+  cronMaxLatenessMs?: number;
+}
+
+export class CronScheduler extends Loggable {
+  static readonly defaultMaxLatenessMs = 60 * 60_000;
   private databaseEngine: DatabaseEngine;
+  private enqueue: CronSchedulerOptions["enqueue"];
+  private maxLatenessMs: number;
 
-  constructor(databaseEngine: DatabaseEngine) {
+  constructor(
+    databaseEngine: DatabaseEngine,
+    { enqueue, cronMaxLatenessMs }: CronSchedulerOptions,
+  ) {
     super();
     this.databaseEngine = databaseEngine;
-    this.cycleIntervalMs = CronScheduler.cronInterval;
+    this.enqueue = enqueue;
+    this.maxLatenessMs = cronMaxLatenessMs ?? CronScheduler.defaultMaxLatenessMs;
+
+    // NaN would lift the bound and a negative value would drop every occurrence, both silently.
+    if (!Number.isFinite(this.maxLatenessMs) || this.maxLatenessMs < 0) {
+      throw new Error(
+        `cronMaxLatenessMs must be a finite number of milliseconds, zero or more: got ${this.maxLatenessMs}`,
+      );
+    }
   }
 
-  async start() {
-    this.logger.info("CronScheduler started");
+  /**
+   * Enqueues every cron job with an occurrence, at or before `now`, that no engine has seen yet and
+   * returns how many. A cron that fails does not hold back the others; what failed is thrown once
+   * all have been visited.
+   */
+  async runDue(now = new Date()): Promise<number> {
+    let fired = 0;
+    const errors: unknown[] = [];
 
-    await this.startCycle();
-  }
-
-  async runCycle() {
     for (const cronJob of JobRegistry.allCronJobs) {
-      const nextRun = getNextCronRun(cronJob.func.cron!);
-      if (nextRun < new Date(new Date().getTime() + CronScheduler.cronInterval)) {
-        const lastScheduledSeconds = this.lastScheduledTimes.get(cronJob.code);
-        // Compare by second precision to prevent multiple scheduling within the same second
-        const nextRunSeconds = Math.floor(nextRun.getTime() / 1000);
-
-        if (lastScheduledSeconds !== nextRunSeconds) {
-          // Distributed lock so a single scheduling window is honored across replicas. The
-          // lock is intentionally never released: it expires on its own and that expiry is
-          // exactly what prevents the double emission within the window.
-          const token = await this.databaseEngine.acquireLock(
-            `cron:${cronJob.code}:${nextRunSeconds}`,
-            CronScheduler.lockTtlMs,
-          );
-          if (!token) {
-            continue;
-          }
-
-          this.lastScheduledTimes.set(cronJob.code, nextRunSeconds);
-          this.logger.info("Scheduling cron job", cronJob.code);
-          Messenger.emit(Event.JobScheduled, cronJob.code);
+      try {
+        if (await this.fireIfDue(cronJob, now)) {
+          fired++;
         }
+      } catch (error) {
+        errors.push(error);
       }
     }
 
-    await Promise.resolve();
+    throwCollected(errors);
+    return fired;
   }
 
-  async shutdown() {
-    while (this.running) {
-      await new Promise<void>((resolve) => {
-        setTimeout(resolve, 100);
-      });
+  /**
+   * Several occurrences missed since the last one seen count as one, the latest. Claiming it and
+   * enqueueing the job are two operations: if the second does not happen, the occurrence is lost.
+   */
+  private async fireIfDue({ code, func }: JobDefinition, now: Date): Promise<boolean> {
+    const occurrence = getPreviousCronRun(func.cron!, now);
+    const lastSeen = await this.databaseEngine.getCronState(code);
+
+    // First time any engine sees this cron: what came due before now is never fired.
+    if (lastSeen === null) {
+      await this.databaseEngine.initCronState(code, now);
+      return false;
     }
-    this.logger.info("CronScheduler stopped");
+
+    if (occurrence <= lastSeen) {
+      return false;
+    }
+
+    // The distributed claim: of the instances that see this occurrence, one advances the state.
+    if (!(await this.databaseEngine.advanceCronState(code, occurrence))) {
+      return false;
+    }
+
+    if (now.getTime() - occurrence.getTime() > this.maxLatenessMs) {
+      this.logger.warn(
+        `Cron job "${code}" not fired: its occurrence of ${occurrence.toISOString()} is more than ${this.maxLatenessMs} ms old`,
+      );
+      return false;
+    }
+
+    this.logger.info("Scheduling cron job", code);
+    await this.enqueue(code);
+    return true;
   }
 }

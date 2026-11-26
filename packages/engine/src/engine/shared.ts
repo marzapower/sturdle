@@ -1,7 +1,33 @@
 import { Logger } from "../logger.js";
 
-import type { Chatter } from "./messenger.js";
-import { Event, Messenger } from "./messenger.js";
+import type { Chatter, Messenger } from "./messenger.js";
+import { Event } from "./messenger.js";
+
+/**
+ * How long a shutdown waits for something under way before it goes on without it: a job in flight
+ * (each worker), a start or a pass, and the disconnection of the database (the engine).
+ */
+export const SHUTDOWN_WAIT_MS = 10_000;
+
+/**
+ * Resolves true as soon as `work` has settled, however it did, or false once `ms` have passed
+ * first. Never rejects: whoever cares how `work` ended awaits it.
+ */
+export async function settlesWithin(work: Promise<unknown>, ms: number): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
+  const expired = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), ms);
+  });
+  const settled = work.then(
+    () => true,
+    () => true,
+  );
+  try {
+    return await Promise.race([settled, expired]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export abstract class Loggable {
   logger: Logger;
@@ -30,11 +56,13 @@ export abstract class Stoppable extends Loggable implements Chatter {
   protected cycleIntervalMs = 100;
 
   protected stoppablesToWaitFor: Set<Stoppable> = new Set<Stoppable>();
+  protected readonly messenger: Messenger;
 
-  constructor() {
+  constructor(messenger: Messenger) {
     super();
-    Messenger.listen(this, Event.GracefullyShutdown, () => void this.stop());
-    Messenger.listen(this, Event.StoppableStopped, (stoppable: Stoppable) => {
+    this.messenger = messenger;
+    this.messenger.listen(this, Event.GracefullyShutdown, () => void this.stop());
+    this.messenger.listen(this, Event.StoppableStopped, (stoppable: Stoppable) => {
       if (this == stoppable) {
         return;
       }
@@ -64,20 +92,17 @@ export abstract class Stoppable extends Loggable implements Chatter {
       }
     }
 
-    Messenger.stopListening(this);
+    this.messenger.stopListening(this);
 
     // Clear any running cycle interval
-    if (this.cycleInterval) {
-      clearTimeout(this.cycleInterval);
-      this.cycleInterval = null;
-    }
+    this.clearCycle();
 
     this.shuttingDown = true;
-    Messenger.emit(Event.StoppableStopping, this);
+    this.messenger.emit(Event.StoppableStopping, this);
     await this.shutdown();
     this.stopped = true;
 
-    Messenger.emit(Event.StoppableStopped, this);
+    this.messenger.emit(Event.StoppableStopped, this);
   }
 
   async startCycle() {
@@ -88,14 +113,33 @@ export abstract class Stoppable extends Loggable implements Chatter {
     this.running = true;
     await this.runCycle();
 
-    if (this.cycleInterval) {
-      clearTimeout(this.cycleInterval);
-    }
+    this.clearCycle();
 
     this.running = false;
+    if (!this.keepsCycling()) {
+      return;
+    }
     this.cycleInterval = setTimeout(() => {
       void this.startCycle();
-    }, this.cycleIntervalMs);
+    }, this.nextCycleDelayMs());
+  }
+
+  /** Disarms the timer of the next cycle, if one is armed. */
+  protected clearCycle(): void {
+    if (this.cycleInterval) {
+      clearTimeout(this.cycleInterval);
+      this.cycleInterval = null;
+    }
+  }
+
+  /** Whether another cycle is to follow, asked after each one. Override to end the loop. */
+  protected keepsCycling(): boolean {
+    return true;
+  }
+
+  /** The pause before the next cycle, asked after each one. Override to vary it. */
+  protected nextCycleDelayMs(): number {
+    return this.cycleIntervalMs;
   }
 
   waitForStoppable(stoppable: Stoppable) {

@@ -13,9 +13,11 @@ export { type Log, Logger, LogLevel, logLevelToName } from "./logger.js";
 
 // Convenience exports for external adapter usage
 export { Engine } from "./engine/engine.js";
+export { type EngineMode, type EngineOptions } from "./engine/engine.js";
+export { TickError, type TickResult } from "./engine/pass.js";
 export { EnhancedJob } from "./database/enhanced-job.js";
 export { type JobDefinition, JobRegistry } from "./engine/registry.js";
-export { getNextCronRun, parseCronExpression } from "./engine/utils.js";
+export { getNextCronRun, getPreviousCronRun, parseCronExpression } from "./engine/utils.js";
 export { JOB_SUSPENDED, JobSuspended } from "./engine/dispatcher.js";
 export { type PayloadIssue, type PayloadValidation, validateJobPayload } from "./engine/payload.js";
 

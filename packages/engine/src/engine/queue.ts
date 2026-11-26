@@ -3,7 +3,7 @@ import { type Payload } from "../types.js";
 import type { Job, JobMetadata } from "../database/types.js";
 import type { DatabaseEngine } from "./database-engine.js";
 import type { QueueConfig } from "./shared.js";
-import { Event, Messenger } from "./messenger.js";
+import { Event, type Messenger } from "./messenger.js";
 import { Loggable } from "./shared.js";
 
 export class Queue extends Loggable {
@@ -14,14 +14,21 @@ export class Queue extends Loggable {
   private databaseEngine: DatabaseEngine;
   private isPolling = false;
   private consumerName: string;
+  private messenger: Messenger;
 
-  constructor(config: QueueConfig, databaseEngine: DatabaseEngine, consumerName: string) {
+  constructor(
+    config: QueueConfig,
+    databaseEngine: DatabaseEngine,
+    consumerName: string,
+    messenger: Messenger,
+  ) {
     super();
     this.name = config.name;
     this.concurrency = config.concurrency;
     this.priority = config.priority;
     this.databaseEngine = databaseEngine;
     this.consumerName = consumerName;
+    this.messenger = messenger;
   }
 
   async start() {
@@ -30,15 +37,15 @@ export class Queue extends Loggable {
   }
 
   private setupEvents() {
-    Messenger.listen(this, Event.JobCompleted, (job: Job) => {
+    this.messenger.listen(this, Event.JobCompleted, (job: Job) => {
       this.runningJobIds.delete(job.id);
     });
 
-    Messenger.listen(this, Event.JobFailed, (job: Job) => {
+    this.messenger.listen(this, Event.JobFailed, (job: Job) => {
       this.runningJobIds.delete(job.id);
     });
 
-    Messenger.listen(this, Event.JobSuspended, (job: Job) => {
+    this.messenger.listen(this, Event.JobSuspended, (job: Job) => {
       this.runningJobIds.delete(job.id);
     });
   }

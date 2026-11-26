@@ -11,10 +11,9 @@ import type { DatabaseEngine } from "./database-engine.js";
 import type { Chatter } from "./messenger.js";
 import { EnhancedJob } from "../database/enhanced-job.js";
 import JobLogger from "../logger.js";
-import { AsyncScheduler } from "./asyncScheduler.js";
 import { resolveConcurrency } from "./concurrency.js";
-import { CronScheduler } from "./cronScheduler.js";
-import { Event, Messenger } from "./messenger.js";
+import { Event, type Messenger } from "./messenger.js";
+import { PASS_INTERVAL_MS } from "./pass.js";
 import { type Queue } from "./queue.js";
 import { JobRegistry } from "./registry.js";
 import { Stoppable } from "./shared.js";
@@ -23,9 +22,11 @@ import { Worker } from "./worker.js";
 export type OnJobAssigned = (jobId: string, startedAt: Date) => void;
 
 /**
- * Thrown by `step.sleep`/`step.sleepUntil` to unwind the handler when a job must be suspended
- * (persisted as "delayed") instead of blocking a worker in-process. Caught by createJobHandler's
- * top-level catch, never expected to escape it.
+ * Thrown to unwind the handler when a job must be suspended (persisted as "delayed"): by
+ * `step.sleep`/`step.sleepUntil` instead of blocking a worker in-process, and by a step that yields
+ * because the yield deadline has passed (see `Dispatcher.setYieldDeadline`). Handled by
+ * createJobHandler, never expected to escape it. A suspension thrown by a step stands even if the
+ * handler catches it.
  */
 export class JobSuspended extends Error {
   constructor(public readonly wakeAt: Date) {
@@ -60,7 +61,6 @@ export function wasErrorReported(error: unknown): boolean {
 }
 
 export class Dispatcher extends Stoppable implements Chatter {
-  private static jobQueueInterval = 50;
   private static maxQueueSize = 1000; // Prevent memory leaks
   // Interval between lease renewals for a "processing" job (see createJobHandler). Mutable so
   // tests can lower it instead of relying on fake timers.
@@ -69,8 +69,9 @@ export class Dispatcher extends Stoppable implements Chatter {
   private workers: Set<Worker> = new Set<Worker>();
   private availableWorkers = new Set<Worker>();
   private jobQueue: Job[] = [];
-  private cronScheduler: CronScheduler;
-  private asyncScheduler: AsyncScheduler;
+  private outcomeTotals = { completed: 0, failed: 0, suspended: 0 };
+  private yieldDeadline: number | null = null; // epoch milliseconds
+  private claimingStopped = false;
   private registeredQueues = new Set<Queue>();
   public databaseEngine: DatabaseEngine;
   private onJobAssigned?: OnJobAssigned;
@@ -79,10 +80,11 @@ export class Dispatcher extends Stoppable implements Chatter {
   constructor(
     maxWorkers = 10,
     databaseEngine: DatabaseEngine,
+    messenger: Messenger,
     onJobAssigned?: OnJobAssigned,
     onEvent?: EngineEventListener,
   ) {
-    super();
+    super(messenger);
 
     this.databaseEngine = databaseEngine;
     this.onJobAssigned = onJobAssigned;
@@ -91,16 +93,10 @@ export class Dispatcher extends Stoppable implements Chatter {
 
     for (let i = 0; i < maxWorkers; i++) {
       this.logger.debug("Creating worker", i);
-      const worker = new Worker(this, `worker-${i}`);
+      const worker = new Worker(this, `worker-${i}`, messenger);
       this.workers.add(worker);
       this.waitForStoppable(worker);
     }
-    this.cronScheduler = new CronScheduler(databaseEngine);
-    this.asyncScheduler = new AsyncScheduler();
-    this.waitForStoppable(this.cronScheduler);
-    this.waitForStoppable(this.asyncScheduler);
-
-    this.cycleIntervalMs = Dispatcher.jobQueueInterval;
   }
 
   async start() {
@@ -108,22 +104,31 @@ export class Dispatcher extends Stoppable implements Chatter {
 
     this.setupEvents();
 
-    const allPromises = [
-      ...Array.from(this.workers.values()).map(async (worker) => {
+    await Promise.allSettled(
+      Array.from(this.workers.values()).map(async (worker) => {
         await worker.start();
       }),
-      this.cronScheduler.start(),
-      this.asyncScheduler.start(),
-    ];
-
-    await Promise.allSettled(allPromises);
-    await this.startCycle();
+    );
 
     this.logger.info("Dispatcher started");
   }
 
+  /**
+   * For good, from the moment a shutdown is requested: no further job is claimed and none is given to
+   * a worker. A job that was claimed already is handed back (see `handBackBufferedJobs`).
+   */
+  stopClaiming(): void {
+    this.claimingStopped = true;
+  }
+
+  override async stop() {
+    this.stopClaiming();
+    await super.stop();
+  }
+
   async shutdown() {
     this.logger.info("Shutting down dispatcher with", this.workers.size, "workers");
+    this.stopClaiming();
 
     // Stop all workers gracefully
     const shutdownPromises = Array.from(this.workers).map(async (worker) => {
@@ -136,9 +141,10 @@ export class Dispatcher extends Stoppable implements Chatter {
 
     await Promise.allSettled(shutdownPromises);
 
+    await this.handBackBufferedJobs();
+
     this.workers.clear();
     this.availableWorkers.clear();
-    this.jobQueue.length = 0;
 
     this.logger.info("Dispatcher shutdown completed");
   }
@@ -149,11 +155,10 @@ export class Dispatcher extends Stoppable implements Chatter {
   }
 
   /**
-   * Registers a queue for delayed-job polling.
+   * Registers a queue for job polling.
    */
   registerQueue(queue: Queue): void {
     this.registeredQueues.add(queue);
-    this.asyncScheduler.registerQueue(queue);
     this.logger.debug(`Registered queue "${queue.name}" for job polling`);
   }
 
@@ -166,87 +171,140 @@ export class Dispatcher extends Stoppable implements Chatter {
   }
 
   private setupEvents() {
-    Messenger.listen(this, Event.WorkerReady, (worker: Worker) => {
+    this.messenger.listen(this, Event.WorkerReady, (worker: Worker) => {
       this.availableWorkers.add(worker);
     });
 
-    Messenger.listen(this, Event.WorkerJobCompleted, (worker: Worker, job: Job) => {
+    this.messenger.listen(this, Event.WorkerJobCompleted, (worker: Worker, job: Job) => {
       this.availableWorkers.add(worker);
-      Messenger.emit(Event.JobCompleted, job);
+      this.outcomeTotals.completed++;
+      this.messenger.emit(Event.JobCompleted, job);
     });
 
-    Messenger.listen(this, Event.WorkerJobFailed, (worker: Worker, job: Job, error: unknown) => {
-      this.availableWorkers.add(worker);
-      Messenger.emit(Event.JobFailed, job, error);
-    });
+    this.messenger.listen(
+      this,
+      Event.WorkerJobFailed,
+      (worker: Worker, job: Job, error: unknown) => {
+        this.availableWorkers.add(worker);
+        this.outcomeTotals.failed++;
+        this.messenger.emit(Event.JobFailed, job, error);
+      },
+    );
 
-    Messenger.listen(this, Event.WorkerJobSuspended, (worker: Worker, job: Job) => {
+    this.messenger.listen(this, Event.WorkerJobSuspended, (worker: Worker, job: Job) => {
       this.availableWorkers.add(worker);
-      Messenger.emit(Event.JobSuspended, job);
-    });
-
-    Messenger.listen(this, Event.JobScheduled, (code: string) => {
-      this.logger.debug("Scheduling job", code);
-      const append = async () => {
-        await this.enqueueJob(code, {}, {});
-      };
-      void append();
+      this.outcomeTotals.suspended++;
+      this.messenger.emit(Event.JobSuspended, job);
     });
   }
 
   async runCycle() {
-    if (this.availableWorkers.size === 0) {
-      this.logger.debug("No workers available, skipping job queue processing");
-      this.logger.debug("Available workers", this.availableWorkers);
-      return;
+    // The dispatcher arms no timer: the engine's pass drives it through assignAndClaim.
+  }
+
+  /**
+   * Assigns buffered jobs to free workers and, when `claim` is true and nothing is left buffered,
+   * claims new ones while workers are free. No further claim starts once `PASS_INTERVAL_MS` has
+   * elapsed, so that a backlog which never empties cannot keep the pass open. Returns the number
+   * of jobs claimed, and `cutShort`: true if that bound ended the claiming while a worker was
+   * still free and the last claim had returned a job. Database errors are thrown to the caller.
+   * After `stopClaiming` it only hands back what is claimed and has no worker.
+   */
+  async assignAndClaim(claim: boolean): Promise<{ claimed: number; cutShort: boolean }> {
+    const startedAt = Date.now();
+    let claimed = 0;
+    let cutShort = false;
+
+    while (!this.claimingStopped && this.availableWorkers.size > 0) {
+      this.assignBufferedJobs();
+
+      if (!claim || this.jobQueue.length > 0) {
+        break;
+      }
+
+      if (Date.now() - startedAt >= PASS_INTERVAL_MS) {
+        cutShort = claimed > 0 && this.availableWorkers.size > 0;
+        break;
+      }
+
+      const job = await this.getNextJob();
+      if (!job) {
+        break;
+      }
+
+      this.logger.debug("Found job", job.id);
+      this.jobQueue.push(job);
+      claimed++;
     }
 
-    try {
-      while (this.jobQueue.length > 0 && this.availableWorkers.size > 0) {
-        const job = this.jobQueue.shift()!;
-        const worker = this.getFirstFreeWorker();
+    // Asked again here: the shutdown may have come while the last claim was under way.
+    if (this.claimingStopped) {
+      await this.handBackBufferedJobs();
+    }
 
-        if (worker) {
-          try {
-            this.availableWorkers.delete(worker);
-            this.onJobAssigned?.(job.id, new Date());
-            worker.assignJob(job);
-          } catch (error) {
-            console.error(`Assignment failed for job ${job.id}:`, error);
+    return { claimed, cutShort };
+  }
 
-            emitEngineEvent(this.onEvent, {
-              type: "job.assignment-error",
-              jobId: job.id,
-              code: job.code,
-              error,
-            });
+  /**
+   * Makes the buffered jobs claimable again, without the attempt their claim counted: each is
+   * suspended until now. Never throws: a job that cannot be handed back stays "processing" until
+   * the stale sweep releases it.
+   */
+  private async handBackBufferedJobs(): Promise<void> {
+    // Taken out of the buffer at once, so that no job is handed back twice.
+    for (const job of this.jobQueue.splice(0)) {
+      try {
+        await this.databaseEngine.suspendJob(job.queueName, job.id, new Date());
+        this.logger.info(`Handed back job ${job.id}: claimed, and not started before the shutdown`);
+        this.messenger.emit(Event.JobSuspended, job);
+      } catch (error) {
+        this.logger.error(
+          `Could not hand back job ${job.id}: it stays "processing" until the stale sweep`,
+          error,
+        );
+      }
+    }
+  }
 
-            if (this.jobQueue.length < Dispatcher.maxQueueSize) {
-              this.jobQueue.unshift(job);
-            } else {
-              this.logger.error(
-                `Job queue at capacity (${Dispatcher.maxQueueSize}), dropping job ${job.id}`,
-              );
-              emitEngineEvent(this.onEvent, {
-                type: "job.dropped",
-                jobId: job.id,
-                code: job.code,
-                reason: "queue-overflow",
-              });
-            }
-            if (worker.isAvailable) {
-              this.availableWorkers.add(worker);
-            }
-          }
+  private assignBufferedJobs(): void {
+    while (this.jobQueue.length > 0 && this.availableWorkers.size > 0) {
+      const worker = this.getFirstFreeWorker();
+      if (!worker) {
+        return; // the job stays buffered
+      }
+      const job = this.jobQueue.shift()!;
+
+      try {
+        this.availableWorkers.delete(worker);
+        this.onJobAssigned?.(job.id, new Date());
+        worker.assignJob(job);
+      } catch (error) {
+        console.error(`Assignment failed for job ${job.id}:`, error);
+
+        emitEngineEvent(this.onEvent, {
+          type: "job.assignment-error",
+          jobId: job.id,
+          code: job.code,
+          error,
+        });
+
+        if (this.jobQueue.length < Dispatcher.maxQueueSize) {
+          this.jobQueue.unshift(job);
+        } else {
+          this.logger.error(
+            `Job queue at capacity (${Dispatcher.maxQueueSize}), dropping job ${job.id}`,
+          );
+          emitEngineEvent(this.onEvent, {
+            type: "job.dropped",
+            jobId: job.id,
+            code: job.code,
+            reason: "queue-overflow",
+          });
+        }
+        if (worker.isAvailable) {
+          this.availableWorkers.add(worker);
         }
       }
-
-      // Nothing left queued in-process: try to pull new jobs from the queues.
-      if (this.jobQueue.length === 0) {
-        await this.fetchNewJobs();
-      }
-    } catch (error) {
-      this.logger.error("Error processing job queue", error);
     }
   }
 
@@ -304,23 +362,6 @@ export class Dispatcher extends Stoppable implements Chatter {
     });
   }
 
-  private async fetchNewJobs() {
-    try {
-      const job = await this.getNextJob();
-      if (job) {
-        this.logger.debug("Found job", job.id);
-        this.jobQueue.push(job);
-        // If workers are available, process the queue right away.
-        if (this.availableWorkers.size > 0) {
-          this.logger.debug("Found available workers, processing job queue");
-          await this.runCycle();
-        }
-      }
-    } catch (error) {
-      console.error("Error fetching new jobs:", error);
-    }
-  }
-
   private async getNextJob() {
     // Only registered queues, sorted by priority.
     const sortedQueues = Array.from(this.registeredQueues.values()).sort(
@@ -328,6 +369,9 @@ export class Dispatcher extends Stoppable implements Chatter {
     );
 
     for (const queue of sortedQueues) {
+      if (this.claimingStopped) {
+        break;
+      }
       const job = await queue.getNextJob();
       if (job) {
         return job;
@@ -335,6 +379,43 @@ export class Dispatcher extends Stoppable implements Chatter {
     }
 
     return null;
+  }
+
+  /** Workers with a job in flight. */
+  get busyWorkers(): number {
+    return Array.from(this.workers).filter((worker) => worker.isBusy).length;
+  }
+
+  /** Jobs claimed and still waiting for a worker. */
+  get bufferedJobs(): number {
+    return this.jobQueue.length;
+  }
+
+  /** Running totals of how the jobs assigned by this dispatcher ended, as a snapshot. */
+  get outcomes(): { completed: number; failed: number; suspended: number } {
+    return { ...this.outcomeTotals };
+  }
+
+  /**
+   * Sets the time, in epoch milliseconds, from which a running job is suspended at its next step
+   * instead of starting it. Not stopped: a replayed step, a step called from inside a `step.run`
+   * callback, and any step of a run that has not completed one yet. `null`, the default, is no
+   * deadline.
+   */
+  setYieldDeadline(at: number | null): void {
+    this.yieldDeadline = at;
+  }
+
+  /** True once the yield deadline has passed, if one is set. */
+  shouldYield(): boolean {
+    return this.yieldDeadline !== null && Date.now() >= this.yieldDeadline;
+  }
+
+  /** Resolves when no worker has a job in flight. */
+  async waitForIdle(): Promise<void> {
+    while (this.busyWorkers > 0) {
+      await Promise.allSettled(Array.from(this.workers, (worker) => worker.waitForCompletion()));
+    }
   }
 
   getStats() {
@@ -460,6 +541,42 @@ export function createJobHandler(
       await enhancedJob.saveSteps(steps);
     };
 
+    // The first suspension thrown in this execution. It holds whatever the handler does with the
+    // exception: the job is suspended until then.
+    let suspension: JobSuspended | undefined;
+    const suspend = (wakeAt: Date): never => {
+      suspension ??= new JobSuspended(wakeAt);
+      throw suspension;
+    };
+
+    // How many `step.run` callbacks are executing.
+    let runDepth = 0;
+
+    // Whether this execution has completed a step, one that later runs replay.
+    let completedAStep = false;
+
+    // Called by every step that is not a replay, before it records or does anything; the step must
+    // not go on if this throws or returns a promise (which rejects). A suspended job starts no
+    // further step. Past the yield deadline the job is suspended here, due again at once, but not
+    // before this execution has completed a step: every yield leaves less to do. Neither
+    // interrupts a `step.run` callback: what it calls is part of that step.
+    const suspendIfDue = (key: string): Promise<never> | undefined => {
+      if (runDepth > 0) return undefined;
+      const recorded = suspension;
+      if (recorded) {
+        // Thrown again only after a macrotask: a handler that retries a step whatever it throws
+        // must not keep timers and I/O from running. Nothing here ends such a loop.
+        return new Promise<never>((_, reject) => {
+          setTimeout(() => reject(recorded), 0);
+        });
+      }
+      if (completedAStep && dispatcher.shouldYield()) {
+        logger.system.info(`Yielding before step '${key}': tick budget spent`);
+        suspend(new Date());
+      }
+      return undefined;
+    };
+
     logger.system.info("Running task", funcDef.name);
     logger.system.info("Job payload:", JSON.stringify(payload));
 
@@ -485,6 +602,9 @@ export function createJobHandler(
               await recordReplay(key, memoized);
               return;
             }
+
+            const refused = suspendIfDue(key);
+            if (refused) return refused;
 
             logger.system.info(`Sending event: ${id}`);
 
@@ -518,6 +638,7 @@ export function createJobHandler(
               result: stepResult,
             });
             await enhancedJob.saveSteps(steps);
+            completedAStep = true;
           },
           run: async <J>(stepName: string, fn: () => J | Promise<J>): Promise<J> => {
             const key = nextKey(stepName);
@@ -527,6 +648,9 @@ export function createJobHandler(
               await recordReplay(key, memoized);
               return memoized.result as J;
             }
+
+            const refused = suspendIfDue(key);
+            if (refused) return refused;
 
             const startedAt = new Date();
             const startTs = Date.now();
@@ -548,7 +672,13 @@ export function createJobHandler(
             enhancedJob.saveSteps(steps).catch(noop);
 
             try {
-              const out = await Promise.resolve(fn());
+              let out: J;
+              runDepth++;
+              try {
+                out = await Promise.resolve(fn());
+              } finally {
+                runDepth--;
+              }
               const duration = Date.now() - startTs;
               stepEntry.completedAt = new Date();
               stepEntry.duration = duration;
@@ -562,6 +692,7 @@ export function createJobHandler(
 
               // Await the completed write: memoization is only reliable once this is durable.
               await enhancedJob.saveSteps(steps);
+              completedAStep = true;
               return out;
             } catch (e) {
               const duration = Date.now() - startTs;
@@ -587,6 +718,9 @@ export function createJobHandler(
               return;
             }
 
+            const refused = suspendIfDue(key);
+            if (refused) return refused;
+
             if (ms <= 0) {
               return;
             }
@@ -607,7 +741,7 @@ export function createJobHandler(
             });
             await enhancedJob.saveSteps(steps);
 
-            throw new JobSuspended(wakeAt);
+            suspend(wakeAt);
           },
           sleepUntil: async (stepName: string, date: Date | string) => {
             const key = nextKey(stepName);
@@ -617,6 +751,9 @@ export function createJobHandler(
               await recordReplay(key, memoized);
               return;
             }
+
+            const refused = suspendIfDue(key);
+            if (refused) return refused;
 
             const target = typeof date === "string" ? new Date(date) : date;
             const now = new Date();
@@ -638,13 +775,15 @@ export function createJobHandler(
             });
             await enhancedJob.saveSteps(steps);
 
-            throw new JobSuspended(target);
+            suspend(target);
           },
         },
         logger,
       };
 
       result = await funcDef.func(enhancedCtx);
+      // The handler caught a suspension and returned.
+      if (suspension) throw suspension;
       if (result) {
         logger.system.info("Task result");
         logger.system.info(JSON.stringify(result) ?? "undefined");
@@ -657,9 +796,13 @@ export function createJobHandler(
       });
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
     } catch (e: any) {
-      if (e instanceof JobSuspended) {
-        logger.system.info(`Job suspended until ${e.wakeAt.toISOString()}`);
-        await dispatcher.databaseEngine.suspendJob(job.queueName, jobId, e.wakeAt);
+      // `suspension` is set also when the handler caught it and then threw something else.
+      const thrown: unknown = suspension ?? e;
+      if (thrown instanceof JobSuspended) {
+        // The suspension wins over what failed after it: logged, or it would leave no trace.
+        if (e !== thrown) logger.error("Error thrown after the job was suspended", e);
+        logger.system.info(`Job suspended until ${thrown.wakeAt.toISOString()}`);
+        await dispatcher.databaseEngine.suspendJob(job.queueName, jobId, thrown.wakeAt);
         return JOB_SUSPENDED;
       }
 

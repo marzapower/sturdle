@@ -9,9 +9,10 @@ Read `README.md`, `docs/guarantees.md` and `docs/pro.md` before changing anythin
 
 ## Rules
 
-- **Three packages, one DAG.** `@sturdle/engine` imports no workspace package; `@sturdle/postgres`
-  imports only `@sturdle/engine` (and `pg`); `@sturdle/ui` imports no engine code and no adapter.
-  Enforced by `.dependency-cruiser.cjs`; `pnpm boundaries` must stay green.
+- **Four packages, one DAG.** `@sturdle/engine` imports no workspace package; `@sturdle/postgres`
+  imports only `@sturdle/engine` (and `pg`); `@sturdle/serverless` imports only `@sturdle/engine`;
+  `@sturdle/ui` imports no engine code and no adapter. Enforced by `.dependency-cruiser.cjs`;
+  `pnpm boundaries` must stay green.
 - **Technology neutrality.** No ORM in the engine or its adapter, no platform-specific code
   (hosting, error tracker, vendor SDK) inside the engine. Integrations go through the telemetry
   hook (`onEvent`) or through a `DatabaseAdapter`.

@@ -57,21 +57,54 @@ Everything the definition accepts: `cron` (`"0 9 * * MON"` or `"TZ=Europe/Rome 0
 `queue`, `concurrency` (`5`, or `{ limit: 1, key: "orderId" }` to limit per payload value),
 `payloadSchema` (a zod schema, validated before the first attempt), `onDeadLetter`. Enqueue
 options: `delayUntil`, `priority`, `maxAttempts` (default 3, exponential backoff between
-attempts). Pass `onEvent` to `Engine` to forward `job.error`, `job.dead-lettered` and the other
-engine events to your own observability stack — the engine never imports a vendor SDK.
+attempts). Pass `onEvent` to `Engine` to forward `job.error`, `job.dead-lettered`, `engine.lag`
+(work overdue for too long) and the other engine events to your own observability stack — the
+engine never imports a vendor SDK.
 
 Read [`docs/guarantees.md`](docs/guarantees.md) before you rely on it in production: it says
 what at-least-once means for your handlers, how a job is claimed, what happens when a process
-dies, and what is not there yet (no automatic cleanup, no serverless worker).
+dies, and what is not there yet (no automatic cleanup, no transactional enqueue).
+
+## Without a long-running process
+
+On a platform that runs code only to answer a request, run the engine in `on-demand` mode: set
+`STURDLE_MODE=on-demand` (or `mode: "on-demand"`), and have something outside call a route of your
+app on a schedule. `@sturdle/serverless` turns `engine.tick()` into that route's handler:
+
+```ts
+import { createTickHandler } from "@sturdle/serverless";
+// Yours: returns the application's `on-demand` engine, the same instance each time.
+import { getEngine } from "./engine";
+
+let handler: ((request: Request) => Promise<Response>) | undefined;
+
+// The route answers `Authorization: Bearer <TICK_SECRET>` by running one tick.
+export function handleTick(request: Request): Promise<Response> {
+  handler ??= createTickHandler({ engine: getEngine, secret: process.env.TICK_SECRET ?? "" });
+  return handler(request);
+}
+```
+
+One tick releases stale jobs, promotes the delayed jobs that are due, fires due crons, then claims
+and runs jobs until nothing is due or its time budget (50 seconds by default) is nearly spent. To run a new job
+without waiting for the schedule, also call `engine.tick()` after `addJob()`, in your platform's
+"run after the response" hook. Time passes for the engine only while it ticks, so crons, sleeps
+and retries are as precise as your wake-ups are frequent, and a single step must fit within your
+platform's time limit. This mode has been run locally, not on a deployment on a serverless
+platform. Read
+[what it guarantees](docs/guarantees.md#running-without-a-long-running-process) first; the
+[handler's README](packages/serverless/README.md) and the [Next.js example](examples/nextjs)
+show the wiring.
 
 ## Packages
 
-| Package                                  | What it is                                                                                                                                                                                                         |
-| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| [`@sturdle/engine`](packages/engine)     | The job engine: queues, workers, retries with backoff, memoized steps, sleep, cron with a distributed lock, keyed concurrency, dead letter, telemetry hook. Storage-agnostic, ships an in-memory adapter for tests |
-| [`@sturdle/postgres`](packages/postgres) | The Postgres storage adapter on the raw `pg` driver: a dedicated schema (`sturdle` by default), self-applying versioned migrations, safe under concurrent boots                                                    |
-| [`@sturdle/ui`](packages/ui)             | The console's design tokens and presentational React components (timeline per attempt, steps, logs, fleet table, activity chart) and the turtle mark                                                               |
-| [`examples/nextjs`](examples/nextjs)     | A Next.js app with one job, an enqueue route and the worker started from `instrumentation.ts`, with the time to the first job measured                                                                             |
+| Package                                      | What it is                                                                                                                                                                                                                                          |
+| -------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`@sturdle/engine`](packages/engine)         | The job engine: queues, workers, retries with backoff, memoized steps, sleep, cron with persisted state, keyed concurrency, dead letter, telemetry hook, `standalone` and `on-demand` modes. Storage-agnostic, ships an in-memory adapter for tests |
+| [`@sturdle/postgres`](packages/postgres)     | The Postgres storage adapter on the raw `pg` driver: a dedicated schema (`sturdle` by default), self-applying versioned migrations, safe under concurrent boots                                                                                     |
+| [`@sturdle/serverless`](packages/serverless) | The HTTP entry point of `on-demand` mode: a Web-standard `Request` → `Response` handler, behind a shared secret, that runs one tick. Depends on the engine only                                                                                     |
+| [`@sturdle/ui`](packages/ui)                 | The console's design tokens and presentational React components (timeline per attempt, steps, logs, fleet table, activity chart)                                                                                                                    |
+| [`examples/nextjs`](examples/nextjs)         | A Next.js app with one job and an enqueue route, in both modes: a worker started from `instrumentation.ts`, or a tick route called on a schedule. The time to the first job is measured (`standalone`)                                              |
 
 ## Free and Pro
 
@@ -85,7 +118,7 @@ licence model: [`docs/pro.md`](docs/pro.md) and <https://sturdle.dev/pro>.
 | Queues, workers, heartbeat, recovery of stale jobs                                               | —                                                                                                              |
 | Retries with exponential backoff, dead letter                                                    | —                                                                                                              |
 | Memoized `step.run`, `step.sleep` / `step.sleepUntil`                                            | —                                                                                                              |
-| Cron with a distributed lock                                                                     | —                                                                                                              |
+| Cron with persisted state, at most one firing per occurrence ([limits](docs/guarantees.md#cron)) | —                                                                                                              |
 | Global concurrency per task, concurrency per payload key, priority queues                        | —                                                                                                              |
 | Installable console (per-attempt timeline, table, chart) — components today, application planned | —                                                                                                              |
 | Telemetry hook `onEvent`                                                                         | —                                                                                                              |
@@ -115,9 +148,9 @@ tests run from the TypeScript sources and never need a prior build; every real c
 including the example's `next build`, resolves `dist/`.
 
 Boundaries (`.dependency-cruiser.cjs`): `@sturdle/engine` imports no workspace package,
-`@sturdle/postgres` imports only `@sturdle/engine`, `@sturdle/ui` imports neither. Commit
-messages are `<type>(<scope>): <summary>` with `new | enh | fix | chore`, checked by commitlint.
-Agents working here read `AGENTS.md`.
+`@sturdle/postgres` and `@sturdle/serverless` import only `@sturdle/engine`, `@sturdle/ui`
+imports none of them. Commit messages are `<type>(<scope>): <summary>` with
+`new | enh | fix | chore`, checked by commitlint. Agents working here read `AGENTS.md`.
 
 ## Releasing
 
@@ -149,15 +182,15 @@ pnpm build && pnpm release      # or let the release workflow do it from master
 pnpm changeset pre exit         # when 0.1.0 is ready
 ```
 
-`@sturdle/postgres` depends on `@sturdle/engine` as `workspace:^`, which pnpm rewrites to the
-real range (`^0.1.0`) at publish time.
+`@sturdle/postgres` and `@sturdle/serverless` depend on `@sturdle/engine` as `workspace:^`, which
+pnpm rewrites to a real caret range at publish time.
 
 **Supported Node versions.** The packages declare `engines.node >= 20`. The sources were
 grepped for APIs newer than Node 20 (`Promise.withResolvers`, `Array.fromAsync`, the `Set`
-algebra methods, `Object.groupBy`, `import.meta.dirname`, …) and use none; the newest thing they
-rely on is `String.prototype.replaceAll` and `crypto.randomUUID`, both in Node 20. CI runs on
-Node 24 (`.nvmrc`), which is what development requires (`engines` at the root); the floor for
-consumers is 20 until a test on 20 says otherwise.
+algebra methods, `Object.groupBy`, `import.meta.dirname`, …) and use none; the newer things they
+rely on, such as `String.prototype.replaceAll`, `crypto.randomUUID` and the global `Request` and
+`Response`, are all in Node 20. CI runs on Node 24 (`.nvmrc`), which is what development requires
+(`engines` at the root); the floor for consumers is 20 until a test on 20 says otherwise.
 
 ## Licence
 

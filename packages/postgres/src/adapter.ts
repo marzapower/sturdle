@@ -120,16 +120,20 @@ export class PostgresAdapter extends BaseDatabaseAdapter {
 
   private async runInTransaction<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
     const client = await this.pool.connect();
+    let unusable: Error | undefined; // why the transaction could not be ended, if it could not
     try {
       await client.query("BEGIN");
       const result = await fn(client);
       await client.query("COMMIT");
       return result;
     } catch (error) {
-      await client.query("ROLLBACK").catch(() => undefined);
+      await client.query("ROLLBACK").catch((rollbackError: Error) => {
+        unusable = rollbackError;
+      });
       throw error;
     } finally {
-      client.release();
+      // Released with an error, the client is discarded: it may still be inside the transaction.
+      client.release(unusable);
     }
   }
 
@@ -664,6 +668,50 @@ export class PostgresAdapter extends BaseDatabaseAdapter {
       `DELETE FROM ${this.t("distributed_locks")} WHERE expires_at < now()`,
     );
     return rowCount ?? 0;
+  }
+
+  async getCronState(code: string): Promise<Date | null> {
+    const { rows } = await this.pool.query<{ last_occurrence: Date }>(
+      `SELECT last_occurrence FROM ${this.t("cron_state")} WHERE code = $1`,
+      [code],
+    );
+    return rows[0]?.last_occurrence ?? null;
+  }
+
+  async initCronState(code: string, at: Date): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO ${this.t("cron_state")} (code, last_occurrence) VALUES ($1, $2)
+       ON CONFLICT (code) DO NOTHING`,
+      [code, at],
+    );
+  }
+
+  // A single conditional UPDATE: a concurrent caller waits for the row, then evaluates the WHERE
+  // against the value the winner just committed and affects nothing.
+  async advanceCronState(code: string, occurrence: Date): Promise<boolean> {
+    const { rowCount } = await this.pool.query(
+      `UPDATE ${this.t("cron_state")} SET last_occurrence = $2, updated_at = now()
+       WHERE code = $1 AND last_occurrence < $2`,
+      [code, occurrence],
+    );
+    return (rowCount ?? 0) > 0;
+  }
+
+  // LEAST ignores a null side, and is null only when both are. The time a delayed job has to reach
+  // comes from this process, not from now(): execute_at is written from an application clock, so a
+  // job suspended a moment ago, due at once, is not missed when the database clock is behind.
+  async getOldestOverdueAt(queueName: string): Promise<Date | null> {
+    const { rows } = await this.pool.query<{ oldest: Date | null }>(
+      `SELECT LEAST(
+         (SELECT min("timestamp") FROM ${this.t("job_streams")}
+          WHERE queue_name = $1 AND acknowledged = false
+            AND (consumer_name IS NULL OR consumer_name = '')),
+         (SELECT min(execute_at) FROM ${this.t("delayed_jobs")}
+          WHERE queue_name = $1 AND execute_at <= $2)
+       ) AS oldest`,
+      [queueName, new Date()],
+    );
+    return rows[0]?.oldest ?? null;
   }
 
   async getChildJobIds(jobId: string): Promise<string[]> {

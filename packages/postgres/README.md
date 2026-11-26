@@ -1,8 +1,9 @@
 # @sturdle/postgres
 
 A `PostgresAdapter` for `@sturdle/engine`'s `BaseDatabaseAdapter`, built directly on the `pg`
-driver — no ORM. It stores jobs, streams, delayed jobs, per-job metadata (logs/steps) and
-distributed locks in a dedicated, app-managed Postgres schema, and ships its own SQL migrations.
+driver — no ORM. It stores jobs, streams, delayed jobs, per-job metadata (logs/steps), cron state
+and distributed locks in a dedicated, app-managed Postgres schema, and ships its own SQL
+migrations. It requires Postgres's default `READ COMMITTED` isolation level (see below).
 
 ## Usage
 
@@ -48,14 +49,20 @@ database without colliding: every table, enum and advisory-lock key is qualified
 ## Migrations
 
 `connect()` runs `SELECT 1` and then `migrate()`; you don't normally need to call `migrate()`
-yourself. It is safe to call from multiple processes/instances at once — it takes a Postgres
-advisory lock (`pg_advisory_lock(hashtext('sturdle:migrate:<schema>'))`) on a dedicated client for
-the whole operation, creates the schema and its `schema_migrations` bookkeeping table inside that
-lock, then applies each pending migration in its own transaction. A concurrent `migrate()` call
-blocks until the first one releases the lock, then finds nothing left to apply.
+yourself. It is safe to call from multiple processes/instances at once:
+
+- When every migration this version knows is recorded in `schema_migrations`, it is a single read
+  of that table, with no lock.
+- Otherwise it opens one `READ COMMITTED` transaction on one client, takes a transaction-scoped
+  advisory lock (`pg_advisory_xact_lock(hashtext('sturdle:migrate:<schema>'))`), creates the schema
+  and the `schema_migrations` bookkeeping table if missing, reads the applied ids again, applies
+  every pending migration and commits. A failure rolls the whole run back.
+- A concurrent `migrate()` call that finds work to do waits for that lock, holding a connection,
+  then finds nothing left to apply. The adapter sets no timeout on the wait.
 
 ```ts
-const { applied } = await adapter.migrate(); // e.g. { applied: ["0001_init"] }
+// On an empty schema:
+const { applied } = await adapter.migrate(); // { applied: ["0001_init", "0002_cron_state"] }
 ```
 
 To get the plain DDL (e.g. to hand to a DBA, or apply through a different tool) without touching a
@@ -75,27 +82,36 @@ a `{{schema}}` placeholder that gets substituted with the configured schema name
 ## Tables
 
 All under the configured schema: `jobs`, `job_streams`, `delayed_jobs`, `job_metadata`,
-`distributed_locks`, plus the `job_status` enum and the `schema_migrations` bookkeeping table. Job
+`cron_state` (for each cron job code, the last occurrence the engines have seen),
+`distributed_locks`, plus the `job_status` enum and the `schema_migrations` bookkeeping table.
+`distributed_locks` serves the adapter's `acquireLock` / `releaseLock` methods: the engine takes no
+lock in it, and only sweeps its expired rows. Job
 ids (and every other table's `id` column) are `text`, generated application-side with
 `crypto.randomUUID()` — there is no database-side id generator to depend on. Every timestamp column
-is `timestamptz(3)`. Foreign keys cascade on delete.
+is `timestamptz(3)`. Foreign keys cascade on delete, the one from a job to the job that created it
+included: deleting a parent job deletes its child jobs.
 
 ## Connection poolers (PgBouncer, RDS Proxy, ...)
 
-- `migrate()` uses a Postgres **session-level** advisory lock (`pg_advisory_lock`, not the
-  transaction-scoped variant) held on one dedicated client for the whole migration run, and
-  releases it explicitly before returning that client to the pool. This requires the pool
-  connection used for `migrate()` to keep the same underlying server session for the duration —
-  fine in direct/session-mode pooling, but **not safe in transaction-pooling mode** (e.g. PgBouncer
-  in `transaction` mode), where a session-level lock can outlive the logical "connection" or be
-  silently dropped. Run migrations against a session-mode (or direct) connection.
-- `dequeueJob`'s per-queue serialization uses a **transaction-scoped** advisory lock
-  (`pg_advisory_xact_lock`), which is safe under transaction pooling as long as the whole
-  transaction stays on one server connection — which `pg.Pool` already guarantees for a single
-  `BEGIN…COMMIT` sequence on one checked-out client.
-- If you point this adapter at a transaction-pooling proxy, run `migrate()` once, out of band,
-  against a direct (session-mode) connection, rather than relying on the adapter's own
-  `connect()` to do it for you on every boot.
+The adapter relies on no session state, so it is written to work behind a transaction-pooling proxy
+(PgBouncer in `transaction` mode, for instance). **It has not been tested behind a real one.**
+
+- `migrate()` and `dequeueJob` serialize with **transaction-scoped** advisory locks
+  (`pg_advisory_xact_lock`), inside a `BEGIN … COMMIT` on one checked-out client; the lock ends
+  with the transaction.
+- Every other query is a single statement, or a transaction on one checked-out client.
+- `connect()` migrates over the same pool: there is no separate migration step.
+
+On a serverless platform each application instance holds its own pool. Consider passing the adapter
+a `pool` with a small `max`.
+
+## Isolation level
+
+The adapter assumes the default isolation level, `READ COMMITTED`: apart from the migration
+transaction, it does not set one. With `default_transaction_isolation` set to `repeatable read` on
+the database or the role, concurrent calls such as `dequeueJob` and `advanceCronState` fail with
+`could not serialize access due to concurrent update` (and so does `acquireLock`, which the engine
+does not call).
 
 ## Tests
 

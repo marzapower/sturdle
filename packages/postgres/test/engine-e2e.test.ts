@@ -1,17 +1,16 @@
 import { randomUUID } from "node:crypto";
 
 import { Pool } from "pg";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { Engine, type FunctionDefinition, JobRegistry } from "@sturdle/engine";
 
 import { PostgresAdapter } from "../src/adapter.js";
 
 // End-to-end coverage of the engine driving PostgresAdapter for real: memoized steps across a
-// retry, suspend/resume via step.sleep, a cron job under its distributed lock, keyed concurrency,
-// and a dead letter with its hook. JobRegistry and the engine's messenger are process-wide
-// statics, so each test resets the registry and runs exactly one Engine at a time, stopped in
-// afterEach.
+// retry, suspend/resume via step.sleep, a cron job fired once per occurrence (by one engine and by
+// two), two on-demand engines ticking at once, keyed concurrency, and a dead letter with its hook.
+// JobRegistry is a process-wide static, so each test resets it and stops the engines it started.
 const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL;
 
 function randomSchema(): string {
@@ -137,7 +136,7 @@ describe.skipIf(!TEST_DATABASE_URL)("Engine + PostgresAdapter", () => {
     expect(completed.result).toEqual({ done: true });
   }, 20000);
 
-  it("runs a cron job under its distributed lock", async () => {
+  it("runs a cron job once per occurrence", async () => {
     let runCount = 0;
 
     const definition: FunctionDefinition = {
@@ -150,14 +149,172 @@ describe.skipIf(!TEST_DATABASE_URL)("Engine + PostgresAdapter", () => {
       },
     };
 
+    // Occurrences of this cron fall on the even seconds.
+    const occurrenceIndex = () => Math.floor(Date.now() / 2000);
+
     engine = new Engine({ databaseAdapter: adapter });
     engine.registerJobs([definition]);
+    const startedIn = occurrenceIndex();
     await engine.start();
 
-    await waitFor(async () => (runCount > 0 ? runCount : null));
+    await waitFor(async () => (runCount >= 2 ? runCount : null));
+    await engine.gracefullyShutdown();
+    engine = null;
+    const stoppedIn = occurrenceIndex();
 
-    expect(runCount).toBeGreaterThan(0);
+    const jobs = await adapter.listJobsByCode("test/cron-job");
+    expect(jobs.length).toBeGreaterThanOrEqual(2);
+    // At most one job for each occurrence that came due while the engine was up.
+    expect(jobs.length).toBeLessThanOrEqual(stoppedIn - startedIn);
   }, 20000);
+
+  it("two engines fire one cron occurrence once", async () => {
+    const code = "test/cron-two-engines";
+    // A daily cron whose time of day was two minutes ago: that occurrence is due, and the next one
+    // is a day away, so no other occurrence can come due while the test runs.
+    const minute = 60_000;
+    const occurrence = new Date(Math.floor(Date.now() / minute - 2) * minute);
+    JobRegistry.register({
+      name: "cron-two-engines",
+      event: code,
+      cron: `${occurrence.getUTCMinutes()} ${occurrence.getUTCHours()} * * *`,
+      func: async () => ({}),
+    });
+    await adapter.initCronState(code, new Date(occurrence.getTime() - minute));
+
+    const adapters = [new PostgresAdapter({ pool, schema }), new PostgresAdapter({ pool, schema })];
+    // Neither engine goes on from its first look until both have looked: both then find the
+    // occurrence due, and only claiming it can keep the second one from firing it too.
+    let arrived = 0;
+    let release!: () => void;
+    const bothHaveLooked = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const looks = adapters.map((each) => {
+      const read = each.getCronState.bind(each);
+      return vi.spyOn(each, "getCronState").mockImplementation(async (requested) => {
+        const lastSeen = await read(requested);
+        if (++arrived === adapters.length) release();
+        await bothHaveLooked;
+        return lastSeen;
+      });
+    });
+    const engines = adapters.map((databaseAdapter) => new Engine({ databaseAdapter }));
+    try {
+      await Promise.all(engines.map((each) => each.start()));
+      // Each engine has looked at the cron again, and the occurrence has been fired.
+      await waitFor(async () => looks.every((spy) => spy.mock.calls.length >= 2));
+      await waitFor(async () => {
+        const jobs = await adapter.listJobsByCode(code);
+        return jobs.some((job) => job.status === "completed") ? true : null;
+      });
+    } finally {
+      await Promise.all(engines.map((each) => each.gracefullyShutdown()));
+    }
+
+    expect(await adapter.listJobsByCode(code)).toHaveLength(1);
+    expect(await adapter.getCronState(code)).toEqual(occurrence);
+  }, 20000);
+
+  it("two on-demand engines ticking concurrently run each job once", async () => {
+    const code = "test/tick-concurrent";
+    const jobCount = 20;
+    // Runs of each job, keyed by the number its payload carries: one per job id.
+    const runs = new Map<number, number>();
+    JobRegistry.register({
+      name: "tick-concurrent",
+      event: code,
+      func: async (ctx) => {
+        const { index } = ctx.event.data as { index: number };
+        runs.set(index, (runs.get(index) ?? 0) + 1);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        return {};
+      },
+    });
+    const engines = ["tick-a", "tick-b"].map(
+      (instanceId) =>
+        new Engine({
+          databaseAdapter: new PostgresAdapter({ pool, schema }),
+          mode: "on-demand",
+          instanceId,
+        }),
+    );
+
+    try {
+      // Both started before either ticks, so that the two ticks do overlap.
+      await Promise.all(engines.map((each) => each.start()));
+      const jobIds: string[] = [];
+      for (let index = 0; index < jobCount; index++) {
+        jobIds.push(await engines[0]!.addJob(code, { index }));
+      }
+
+      const results = await Promise.all(engines.map((each) => each.tick()));
+
+      expect(jobIds.map((_, index) => runs.get(index))).toEqual(jobIds.map(() => 1));
+      expect(results[0]!.jobs.completed + results[1]!.jobs.completed).toBe(jobCount);
+      expect(results.every((result) => result.jobs.completed > 0)).toBe(true);
+      const jobs = await adapter.listJobsByCode(code);
+      expect(jobs.map((job) => job.id).sort()).toEqual([...jobIds].sort());
+      expect(jobs.every((job) => job.status === "completed" && job.attempts === 1)).toBe(true);
+    } finally {
+      await Promise.all(engines.map((each) => each.gracefullyShutdown()));
+    }
+  }, 20000);
+
+  it("hands back a job claimed as a shutdown comes, claimable again and with its attempt", async () => {
+    let runs = 0;
+    JobRegistry.register({
+      name: "claimed-at-shutdown",
+      event: "test/claimed-at-shutdown",
+      func: async () => {
+        runs++;
+        return {};
+      },
+    });
+    let claimed!: () => void;
+    const claimTaken = new Promise<void>((resolve) => (claimed = resolve));
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => (release = resolve));
+    const dequeue = adapter.dequeueJob.bind(adapter);
+    let held = false;
+    // Holds the claim once the database has committed it and before the engine receives it.
+    const spy = vi.spyOn(adapter, "dequeueJob").mockImplementation(async (queueName, consumer) => {
+      const job = await dequeue(queueName, consumer);
+      if (job && !held) {
+        held = true;
+        claimed();
+        await released;
+      }
+      return job;
+    });
+    const first = new Engine({ databaseAdapter: adapter });
+    engine = first;
+    await first.start();
+    const jobId = await first.addJob("test/claimed-at-shutdown", {});
+    await claimTaken;
+
+    const shutdown = first.gracefullyShutdown();
+    release();
+    await shutdown;
+    engine = null;
+    spy.mockRestore();
+
+    expect(runs).toBe(0);
+    expect(await adapter.getJob(jobId)).toMatchObject({ status: "delayed", attempts: 0 });
+    const delayed = await pool.query(`SELECT 1 FROM "${schema}".delayed_jobs WHERE job_id = $1`, [
+      jobId,
+    ]);
+    expect(delayed.rowCount).toBe(1);
+
+    engine = new Engine({ databaseAdapter: adapter });
+    await engine.start();
+    const completed = await waitFor(async () => {
+      const job = await adapter.getJob(jobId);
+      return job?.status === "completed" ? job : null;
+    });
+    expect(runs).toBe(1);
+    expect(completed.attempts).toBe(1);
+  }, 30000);
 
   it("enforces a keyed concurrency limit of 1", async () => {
     let running = 0;

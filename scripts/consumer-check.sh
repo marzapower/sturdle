@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Consumer check: packs the publishable packages exactly as `npm publish` would, installs the
-# tarballs into a fresh, empty npm project (no workspace, no pnpm, no TypeScript), and runs one
-# job end to end against a real Postgres. This is the "installable from npm" criterion of the
-# first release, and it runs in CI on every push.
+# tarballs into a fresh, empty npm project (no workspace, no pnpm, no TypeScript), runs one job
+# end to end against a real Postgres, and calls the tick handler once without credentials. This
+# is the "installable from npm" criterion of the first release, and it runs in CI on every push.
 #
 # Usage: TEST_DATABASE_URL=postgres://... bash scripts/consumer-check.sh
 set -euo pipefail
@@ -22,7 +22,7 @@ echo "==> Building packages"
 
 echo "==> Packing into $WORK/tarballs"
 mkdir -p "$WORK/tarballs"
-for pkg in engine postgres ui; do
+for pkg in engine postgres serverless ui; do
   (cd "$ROOT/packages/$pkg" && $PNPM pack --out "$WORK/tarballs/$pkg.tgz" >/dev/null)
 done
 ls -la "$WORK/tarballs"
@@ -31,10 +31,12 @@ echo "==> Installing the tarballs into an empty npm project"
 mkdir -p "$WORK/consumer"
 cd "$WORK/consumer"
 npm init -y >/dev/null
-# The postgres tarball depends on @sturdle/engine@^0.1.0, which is not on npm yet: install the
-# engine tarball first so npm resolves that range from the local package instead of the registry.
+# The postgres and serverless tarballs depend on @sturdle/engine@^0.1.0, which is not on npm yet:
+# install the engine tarball first so npm resolves that range from the local package instead of
+# the registry.
 npm install --no-audit --no-fund --loglevel=error "$WORK/tarballs/engine.tgz" >/dev/null
 npm install --no-audit --no-fund --loglevel=error "$WORK/tarballs/postgres.tgz" pg >/dev/null
+npm install --no-audit --no-fund --loglevel=error "$WORK/tarballs/serverless.tgz" >/dev/null
 npm ls --depth=0
 
 cat > check.mjs <<'JS'
@@ -89,3 +91,24 @@ JS
 
 echo "==> Running one job from the installed packages"
 node check.mjs
+
+cat > serverless.mjs <<'JS'
+import { createTickHandler } from "@sturdle/serverless";
+
+const handler = createTickHandler({
+  engine: () => {
+    throw new Error("the engine must not be resolved for an unauthorized request");
+  },
+  secret: "consumer-check",
+});
+const response = await handler(new Request("http://localhost/tick", { method: "POST" }));
+
+if (response.status !== 401) {
+  console.error(`expected 401, got ${response.status}: ${await response.text()}`);
+  process.exit(1);
+}
+console.log("tick handler answered 401 to a request without the secret");
+JS
+
+echo "==> Calling the tick handler from the installed packages"
+node serverless.mjs

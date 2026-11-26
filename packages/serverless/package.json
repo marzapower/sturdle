@@ -1,0 +1,57 @@
+{
+  "name": "@sturdle/serverless",
+  "version": "0.1.0",
+  "description": "HTTP entry point for @sturdle/engine in on-demand mode: a Web-standard Request to Response handler, protected by a shared secret, that runs one tick.",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "sturdle-source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/marzapower/sturdle.git",
+    "directory": "packages/serverless"
+  },
+  "homepage": "https://github.com/marzapower/sturdle#readme",
+  "bugs": {
+    "url": "https://github.com/marzapower/sturdle/issues"
+  },
+  "keywords": [
+    "background-jobs",
+    "job-queue",
+    "serverless",
+    "cron",
+    "sturdle",
+    "typescript"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json"
+  },
+  "dependencies": {
+    "@sturdle/engine": "workspace:^"
+  },
+  "devDependencies": {
+    "@types/node": "^24.13.3",
+    "typescript": "~6.0.3",
+    "vitest": "^4.1.11"
+  }
+}

@@ -2,9 +2,9 @@
  * Architecture boundary rules, run via `pnpm boundaries`
  * (`depcruise packages examples --config .dependency-cruiser.cjs`) inside `pnpm check`.
  *
- * The three published packages form a tiny DAG — engine ← postgres, ui alone — and each one
- * must stay installable on its own: no package reaches into a sibling except along that edge,
- * and none reaches into the examples.
+ * The four published packages form a tiny DAG — engine ← postgres, engine ← serverless, ui
+ * alone — and each one must stay installable on its own: no package reaches into a sibling except
+ * along those edges, and none reaches into the examples.
  */
 module.exports = {
   forbidden: [
@@ -22,6 +22,13 @@ module.exports = {
       comment: "packages/postgres may depend on packages/engine only (DAG: engine ← postgres).",
       from: { path: "^packages/postgres/" },
       to: { path: "^(packages|examples)/", pathNot: "^packages/(postgres|engine)/" },
+    },
+    {
+      name: "sturdle-serverless-imports-only-engine",
+      severity: "error",
+      comment: "packages/serverless may depend on packages/engine only (DAG: engine ← serverless).",
+      from: { path: "^packages/serverless/" },
+      to: { path: "^(packages|examples)/", pathNot: "^packages/(serverless|engine)/" },
     },
     {
       name: "sturdle-ui-standalone",

@@ -50,6 +50,9 @@ importers:
       '@sturdle/postgres':
         specifier: workspace:*
         version: link:../../packages/postgres
+      '@sturdle/serverless':
+        specifier: workspace:^
+        version: link:../../packages/serverless
       next:
         specifier: ^16.3.2
         version: 16.3.6(@types/node@24.19.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
@@ -107,6 +110,22 @@ importers:
       '@types/pg':
         specifier: ^8.23.1
         version: 8.23.1
+      typescript:
+        specifier: ~6.0.3
+        version: 6.0.3
+      vitest:
+        specifier: ^4.1.11
+        version: 4.1.11(@types/node@24.19.0)(vite@8.3.1(@types/node@24.19.0)(jiti@2.6.1))
+
+  packages/serverless:
+    dependencies:
+      '@sturdle/engine':
+        specifier: workspace:^
+        version: link:../engine
+    devDependencies:
+      '@types/node':
+        specifier: ^24.13.3
+        version: 24.19.0
       typescript:
         specifier: ~6.0.3
         version: 6.0.3

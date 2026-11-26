@@ -1,0 +1,9 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "schedules": {
+    "sturdle-tick": {
+      "schedule": "* * * * *",
+      "path": "/api/sturdle/tick"
+    }
+  }
+}

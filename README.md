@@ -111,7 +111,7 @@ show the wiring.
 Sturdle is open core. This repository is the free half and stays MIT; Sturdle Pro is a set of
 features built on top of it, sold as a flat licence per organisation — never per step. None of
 it exists yet, and none of its code will ever live in this repository. Details, prices and the
-licence model: [`docs/pro.md`](docs/pro.md) and <https://sturdle.dev/pro>.
+licence model: [`docs/pro.md`](docs/pro.md) and <https://sturdle.marzapower.com/pro>.
 
 | Free (MIT)                                                                                       | Sturdle Pro (planned)                                                                                          |
 | ------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------- |

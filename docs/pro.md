@@ -5,7 +5,7 @@ Postgres adapter, the console components, the examples and the documentation. **
 is a set of features built on top of them, sold as a licence. None of it exists yet, and none
 of its code will ever live here.
 
-The licence page is at <https://sturdle.dev/pro>.
+The licence page is at <https://sturdle.marzapower.com/pro>.
 
 ## What is free and what will be Pro
 

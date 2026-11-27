@@ -1,6 +1,6 @@
 {
   "name": "@sturdle/serverless",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "HTTP entry point for @sturdle/engine in on-demand mode: a Web-standard Request to Response handler, protected by a shared secret, that runs one tick.",
   "license": "MIT",
   "type": "module",
